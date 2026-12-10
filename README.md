@@ -1,9 +1,32 @@
-# AXE v2.1 — Investment Intelligence OS
+# AXE
 
-AXE is an async FastAPI platform for small/mid-size public-market funds. It connects the dots between investment theses, inbound signals, meeting notes, decks, and compliance, while keeping every PM's data isolated and auditable.
+**Investment Intelligence OS for small and mid-size public-market funds.**
 
-> **Version:** 2.1 (Use-Case Expansion)  
+![Python](https://img.shields.io/badge/python-3.12%2B-blue)
+![FastAPI](https://img.shields.io/badge/FastAPI-async-009688)
+![Release](https://img.shields.io/github/v/release/imaxtiwari/axe)
+![Last commit](https://img.shields.io/github/last-commit/imaxtiwari/axe)
+
+AXE connects investment theses, inbound signals, meeting notes, decks and compliance into one auditable system, with every PM's data isolated. Versioned theses with falsifiable assumptions, specialist signal agents, drift detection, an MNPI review gate, morning briefs, and anti-hallucination scoring on every output.
+
+> **Version:** 2.1 (Use-Case Expansion)
 > **Stack:** Python 3.12+, FastAPI, async SQLAlchemy + aiosqlite (WAL), ChromaDB, Alembic, Pydantic, OpenAI/Anthropic-compatible LLM providers.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    A[Connectors: broker feeds, research APIs, transcripts, decks, CRM] --> B[Signal Ingestion]
+    B --> C[Specialist Signal Agents]
+    C --> D[Drift Detection]
+    D --> E[MNPI Review Gate]
+    E --> F[Morning Briefs and Alerts]
+    G[Thesis Memory] --> D
+    H[Guardrails and Policy Engine] --> E
+    I[Anti-Hallucination Scoring] --> F
+    J[Append-only Audit Log] --- B
+    J --- F
+```
 
 ## What AXE does
 
