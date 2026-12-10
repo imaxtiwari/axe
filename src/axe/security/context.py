@@ -144,7 +144,9 @@ class RequestContextMiddleware:
         proof_token = _http_context.set(None)
         try:
             exempt = scope["method"] in {"GET", "HEAD"} and scope["path"] in {
-                "/", "/healthz", "/ready"
+                "/",
+                "/healthz",
+                "/ready",
             }
             if not exempt:
                 try:
@@ -155,7 +157,9 @@ class RequestContextMiddleware:
                     if len(parts) != 2 or parts[0].lower() != "bearer":
                         raise AuthError("Bearer token required")
                     verified = await self.verifier.verify(parts[1])
-                    factory = getattr(request.app.state, "identity_session_factory", AsyncSessionLocal)
+                    factory = getattr(
+                        request.app.state, "identity_session_factory", AsyncSessionLocal
+                    )
                     async with factory() as session:
                         user = await resolve_identity(session, verified.email)
                         ctx = RequestContext(

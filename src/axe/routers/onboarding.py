@@ -112,12 +112,6 @@ async def thesis_capture(
 
 
 def _verify_self_or_bypass(ctx: RequestContext, target_pm_id: str) -> None:
-    """Require the request context to match the target PM, unless in dev bypass.
-
-    Avoids accidental cross-PM calls without breaking local onboarding dev/test
-    flows when no identity header is sent.
-    """
-    if ctx.pm_id is None and ctx.is_bypass:
-        return
+    """Require the verified request context to match the target PM."""
     if ctx.pm_id != target_pm_id:
         raise HTTPException(status_code=403, detail="Cannot operate on another PM's onboarding")

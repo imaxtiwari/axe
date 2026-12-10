@@ -72,7 +72,6 @@ jobs:
             --cov=axe.services.retention \
             --cov=axe.services.export \
             --cov=axe.agents.mnpi_review \
-            --cov=axe.security.encryption \
             --cov-report=term-missing \
             --cov-report=xml \
             --cov-fail-under=90

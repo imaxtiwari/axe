@@ -5,11 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from collections.abc import AsyncGenerator, Callable
 from typing import TYPE_CHECKING
 
 import pytest
 from sqlalchemy import select, text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
     from fastapi.testclient import TestClient
@@ -454,26 +455,46 @@ async def test_audit_action_works_for_sync_result(db_session: AsyncSession):
     assert log.action_type == "signal_ingest"
 
 
-@pytest.fixture
-def app_client():
-    """FastAPI TestClient fixture with request-context middleware installed."""
-    import asyncio
+_ROLE_USERS: dict[str, tuple[str, str]] = {}
+_AUTH_HEADERS: Callable[[str], dict[str, str]] | None = None
 
+
+@pytest.fixture
+async def app_client(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    auth_settings: Settings,
+    auth_headers: Callable[[str], dict[str, str]],
+):
+    """FastAPI TestClient with verified-JWT middleware and seeded members."""
     from fastapi.testclient import TestClient
 
-    from axe.db.base import Base
-    from axe.db.session import async_engine
+    from axe.db.session import get_async_session
     from axe.exceptions import AuditError, AuthError, IsolationError
     from axe.main import create_app
 
-    app = create_app(settings=Settings(app_env="test"))
+    fund = await _fund_entity(db_session)
+    _ROLE_USERS.clear()
+    for role in ("pm", "admin", "compliance", "compliance_officer"):
+        user = PMUser(
+            id=str(uuid.uuid4()),
+            fund_entity_id=fund.id,
+            email=f"{role}_{uuid.uuid4().hex[:8]}@example.com",
+            role=role,
+        )
+        db_session.add(user)
+        await db_session.flush()
+        _ROLE_USERS[role] = (user.id, user.email)
+    global _AUTH_HEADERS
+    _AUTH_HEADERS = auth_headers
 
-    # Create tables in the DB the global async engine uses.
-    async def _create_tables() -> None:
-        async with async_engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
+    app = create_app(settings=auth_settings)
+    app.state.identity_session_factory = db_session_factory
 
-    asyncio.run(_create_tables())
+    async def _override_get_async_session() -> AsyncGenerator[AsyncSession, None]:
+        yield db_session
+
+    app.dependency_overrides[get_async_session] = _override_get_async_session
 
     @app.get("/__test/auth_error")
     async def _auth_error():
@@ -513,7 +534,7 @@ def test_onboarding_router_blocks_cross_pm(app_client: TestClient):
     response = app_client.post(
         "/onboarding/start",
         json={"pm_id": "pm_target"},
-        headers={"X-PM-ID": "pm_attacker"},
+        headers=_headers(role="admin"),
     )
     assert response.status_code == 403
 
@@ -528,7 +549,7 @@ def test_transcripts_router_blocks_cross_pm(app_client: TestClient):
             "source_type": "polygon",
             "signal_text": "beat EPS",
         },
-        headers={"X-PM-ID": "pm_attacker"},
+        headers=_headers(role="pm"),
     )
     assert response.status_code == 403
 
@@ -554,7 +575,7 @@ def test_axe_error_to_response_contains_envelope():
 
 def test_auth_error_returns_401_and_safe_body(app_client: TestClient):
     """AuthError returns a deterministic JSON envelope without internal details."""
-    response = app_client.get("/__test/auth_error")
+    response = app_client.get("/__test/auth_error", headers=_headers())
     assert response.status_code == 401
     body = response.json()
     assert body["code"] == "auth.failed"
@@ -567,7 +588,7 @@ def test_auth_error_returns_401_and_safe_body(app_client: TestClient):
 def test_isolation_error_returns_403_and_is_audited(app_client: TestClient):
     """IsolationError returns 403, safe message, and writes an AuditLog."""
     response = app_client.get(
-        "/__test/isolation_error", headers={"X-PM-ID": "pm_victim", "X-Request-ID": "req_iso_1"}
+        "/__test/isolation_error", headers={**_headers(), "X-Request-ID": "req_iso_1"}
     )
     assert response.status_code == 403
     body = response.json()
@@ -580,7 +601,7 @@ def test_isolation_error_returns_403_and_is_audited(app_client: TestClient):
 
 def test_audit_error_returns_500_and_safe_body(app_client: TestClient):
     """AuditError returns a deterministic compliance-flavoured envelope."""
-    response = app_client.get("/__test/audit_error")
+    response = app_client.get("/__test/audit_error", headers=_headers())
     assert response.status_code == 500
     body = response.json()
     assert body["code"] == "audit.failed"
@@ -591,7 +612,7 @@ def test_audit_error_returns_500_and_safe_body(app_client: TestClient):
 
 def test_unknown_error_returns_500_generic_code(app_client: TestClient):
     """Unhandled exceptions map to a generic 500 without leaking stack traces."""
-    response = app_client.get("/__test/unknown_error")
+    response = app_client.get("/__test/unknown_error", headers=_headers())
     assert response.status_code == 500
     body = response.json()
     assert body["code"] == "axe.internal_error"
@@ -1024,10 +1045,15 @@ async def test_process_transcript_handler_allows_clean_signal(
 
 
 def _headers(pm_id: str = "pm_007", role: str = "pm") -> dict[str, str]:
-    return {"X-PM-ID": pm_id, "X-Role": role}
+    # Verified JWT for the seeded member with this role; pm_id is legacy
+    # call-site noise, identity and role come from DB membership.
+    assert _AUTH_HEADERS is not None
+    return _AUTH_HEADERS(_ROLE_USERS[role][1])
 
 
 def _transcript_payload(pm_id: str = "pm_007") -> dict[str, str]:
+    if pm_id == "pm_007":
+        pm_id = _ROLE_USERS["pm"][0]
     return {
         "pm_id": pm_id,
         "ticker": "AAPL",
@@ -1103,7 +1129,7 @@ def test_onboarding_requires_admin(app_client: TestClient):
     """Onboarding endpoints are admin-only."""
     admin_resp = app_client.post(
         "/onboarding/start",
-        json={"pm_id": "pm_007"},
+        json={"pm_id": _ROLE_USERS["admin"][0]},
         headers=_headers("pm_007", "admin"),
     )
     assert admin_resp.status_code in {200, 400, 422}

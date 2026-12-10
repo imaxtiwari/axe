@@ -28,64 +28,111 @@ def signing_key() -> tuple[str, dict[str, Any]]:
     numbers = private.public_key().public_numbers()
 
     def encode(value: int) -> str:
-        return base64.urlsafe_b64encode(value.to_bytes((value.bit_length() + 7) // 8, "big")).decode().rstrip("=")
+        return (
+            base64.urlsafe_b64encode(value.to_bytes((value.bit_length() + 7) // 8, "big"))
+            .decode()
+            .rstrip("=")
+        )
 
-    public = {"kty": "RSA", "kid": "synthetic", "alg": "RS256", "use": "sig",
-              "n": encode(numbers.n), "e": encode(numbers.e)}
-    pem = private.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
-                                serialization.NoEncryption()).decode()
+    public = {
+        "kty": "RSA",
+        "kid": "synthetic",
+        "alg": "RS256",
+        "use": "sig",
+        "n": encode(numbers.n),
+        "e": encode(numbers.e),
+    }
+    pem = private.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+    ).decode()
     return pem, public
 
 
 @pytest.fixture
 def auth_settings(signing_key: tuple[str, dict[str, Any]]) -> Settings:
-    return Settings(app_env="test", clerk_issuer="https://issuer.example.invalid",
-                    clerk_authorized_parties=["https://signin.example.invalid"],
-                    clerk_jwks_json=json.dumps({"keys": [signing_key[1]]}))
+    return Settings(
+        app_env="test",
+        clerk_issuer="https://issuer.example.invalid",
+        clerk_authorized_parties=["https://signin.example.invalid"],
+        clerk_jwks_json=json.dumps({"keys": [signing_key[1]]}),
+    )
 
 
 def token(signing_key: tuple[str, dict[str, Any]], **overrides: Any) -> str:
     now = int(time.time())
-    claims = {"iss": "https://issuer.example.invalid", "sub": "user_synthetic",
-              "sid": "sess_synthetic", "iat": now - 1, "nbf": now - 1, "exp": now + 60,
-              "azp": "https://signin.example.invalid", "email": "member@example.invalid",
-              "email_verified": True}
+    claims = {
+        "iss": "https://issuer.example.invalid",
+        "sub": "user_synthetic",
+        "sid": "sess_synthetic",
+        "iat": now - 1,
+        "nbf": now - 1,
+        "exp": now + 60,
+        "azp": "https://signin.example.invalid",
+        "email": "member@example.invalid",
+        "email_verified": True,
+    }
     claims.update(overrides)
     return jwt.encode(claims, signing_key[0], algorithm="RS256", headers={"kid": "synthetic"})
 
 
-async def test_signed_email(auth_settings: Settings, signing_key: tuple[str, dict[str, Any]]) -> None:
+async def test_signed_email(
+    auth_settings: Settings, signing_key: tuple[str, dict[str, Any]]
+) -> None:
     identity = await JWTVerifier(auth_settings).verify(token(signing_key))
     assert identity.email == "member@example.invalid"
     assert identity.subject == "user_synthetic"
     assert identity.session_id == "sess_synthetic"
 
 
-@pytest.mark.parametrize("overrides", [
-    {"email_verified": False}, {"email_verified": "true"}, {"email_verified": 1},
-    {"email_verified": None}, {"email": " member@example.invalid"}, {"email": "a@@b"},
-    {"email": "@b"}, {"email": None}, {"azp": None}, {"azp": "https://attacker.invalid"},
-    {"iss": "https://attacker.invalid"}, {"sub": "user_"}, {"sub": None},
-    {"sid": "sess_"}, {"sid": None}, {"exp": 0}, {"exp": True},
-    {"iat": 9999999999}, {"iat": "1"}, {"nbf": 9999999999}, {"nbf": None},
-])
-async def test_invalid_claims(auth_settings: Settings, signing_key: tuple[str, dict[str, Any]],
-                              overrides: dict[str, Any]) -> None:
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"email_verified": False},
+        {"email_verified": "true"},
+        {"email_verified": 1},
+        {"email_verified": None},
+        {"email": " member@example.invalid"},
+        {"email": "a@@b"},
+        {"email": "@b"},
+        {"email": None},
+        {"azp": None},
+        {"azp": "https://attacker.invalid"},
+        {"iss": "https://attacker.invalid"},
+        {"sub": "user_"},
+        {"sub": None},
+        {"sid": "sess_"},
+        {"sid": None},
+        {"exp": 0},
+        {"exp": True},
+        {"iat": 9999999999},
+        {"iat": "1"},
+        {"nbf": 9999999999},
+        {"nbf": None},
+    ],
+)
+async def test_invalid_claims(
+    auth_settings: Settings, signing_key: tuple[str, dict[str, Any]], overrides: dict[str, Any]
+) -> None:
     with pytest.raises(AuthError):
         await JWTVerifier(auth_settings).verify(token(signing_key, **overrides))
 
 
 @pytest.mark.parametrize("environment", ["test", "development", "production"])
 async def test_missing_origin_blocks_every_environment(
-    auth_settings: Settings, signing_key: tuple[str, dict[str, Any]], environment: str,
+    auth_settings: Settings,
+    signing_key: tuple[str, dict[str, Any]],
+    environment: str,
 ) -> None:
-    settings = auth_settings.model_copy(update={"app_env": environment, "clerk_authorized_parties": []})
+    settings = auth_settings.model_copy(
+        update={"app_env": environment, "clerk_authorized_parties": []}
+    )
     with pytest.raises(AuthError):
         await JWTVerifier(settings).verify(token(signing_key))
 
 
 async def test_audience_optional_but_enforced_when_configured(
-    auth_settings: Settings, signing_key: tuple[str, dict[str, Any]],
+    auth_settings: Settings,
+    signing_key: tuple[str, dict[str, Any]],
 ) -> None:
     await JWTVerifier(auth_settings).verify(token(signing_key))
     auth_settings.clerk_audience = "axe"
@@ -105,8 +152,10 @@ async def test_internal_binding_cannot_authenticate() -> None:
 
 
 async def test_http_membership_is_authoritative_and_fresh(
-    auth_settings: Settings, signing_key: tuple[str, dict[str, Any]],
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession],
+    auth_settings: Settings,
+    signing_key: tuple[str, dict[str, Any]],
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     fund = FundEntity(legal_name="Synthetic fund")
     db_session.add(fund)
@@ -119,14 +168,20 @@ async def test_http_membership_is_authoritative_and_fresh(
     calls = []
 
     @app.get("/__identity")
-    async def identity(ctx: RequestContext = Depends(require_role("pm")),
-                       same: RequestContext = Depends(get_request_context)) -> dict[str, Any]:
+    async def identity(
+        ctx: RequestContext = Depends(require_role("pm")),
+        same: RequestContext = Depends(get_request_context),
+    ) -> dict[str, Any]:
         assert ctx is same is RequestContext.current()
         calls.append(ctx.pm_id)
         return {"pm_id": ctx.pm_id, "fund_id": ctx.fund_id, "role": ctx.role}
 
-    headers = {"Authorization": f"Bearer {token(signing_key, role='admin', pm_id='forged')}",
-               "X-PM-ID": "forged", "X-Fund-ID": "forged", "X-Role": "admin"}
+    headers = {
+        "Authorization": f"Bearer {token(signing_key, role='admin', pm_id='forged')}",
+        "X-PM-ID": "forged",
+        "X-Fund-ID": "forged",
+        "X-Role": "admin",
+    }
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await client.get("/__identity", headers=headers)
         assert response.status_code == 200, response.text
@@ -140,12 +195,25 @@ async def test_http_membership_is_authoritative_and_fresh(
     assert RequestContext.current_or_none() is None
 
 
-@pytest.mark.parametrize("path", [
-    "/onboarding/start", "/api/v1/persona", "/api/v1/transcripts", "/api/v1/mnpi",
-    "/api/v1/audit/log", "/api/v1/compliance", "/api/v1/deals", "/api/v1/lp",
-    "/api/v1/artifacts", "/api/v1/connectors", "/docs", "/openapi.json", "/metrics",
-    "/future-business-route",
-])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/onboarding/start",
+        "/api/v1/persona",
+        "/api/v1/transcripts",
+        "/api/v1/mnpi",
+        "/api/v1/audit/log",
+        "/api/v1/compliance",
+        "/api/v1/deals",
+        "/api/v1/lp",
+        "/api/v1/artifacts",
+        "/api/v1/connectors",
+        "/docs",
+        "/openapi.json",
+        "/metrics",
+        "/future-business-route",
+    ],
+)
 async def test_every_business_path_denies_raw_headers(auth_settings: Settings, path: str) -> None:
     app = create_app(auth_settings)
     with RequestContext.bind(pm_id="forged", fund_id="forged", role="admin"):

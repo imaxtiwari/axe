@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import base64
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from axe.config import Settings
 from axe.db.models import (
@@ -37,18 +37,27 @@ def _mock_provider():
     return MockProvider()
 
 
+_AUTH_HEADERS: Callable[[str], dict[str, str]] | None = None
+
+
 @pytest.fixture
 async def client(
     db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    auth_settings: Settings,
+    auth_headers: Callable[[str], dict[str, str]],
 ) -> AsyncGenerator[TestClient, None]:
     """Return a TestClient whose DB dependency uses the test transaction."""
 
     async def _override_get_async_session() -> AsyncGenerator[AsyncSession, None]:
         yield db_session
 
-    settings = Settings(app_env="test", database_url="sqlite+aiosqlite:///:memory:")
+    settings = auth_settings.model_copy(update={"database_url": "sqlite+aiosqlite:///:memory:"})
     app = create_app(settings=settings)
+    app.state.identity_session_factory = db_session_factory
     app.dependency_overrides[get_async_session] = _override_get_async_session
+    global _AUTH_HEADERS
+    _AUTH_HEADERS = auth_headers
     with TestClient(app) as test_client:
         yield test_client
     app.dependency_overrides.clear()
@@ -66,10 +75,11 @@ async def _fund_entity(session: AsyncSession) -> FundEntity:
 
 
 async def _pm_user(session: AsyncSession, fund_id: str) -> PMUser:
+    user_id = str(uuid.uuid4())
     user = PMUser(
-        id=str(uuid.uuid4()),
+        id=user_id,
         fund_entity_id=fund_id,
-        email=f"test_{uuid.uuid4().hex[:8]}@example.com",
+        email=f"{user_id}@example.com",
     )
     session.add(user)
     await session.flush()
@@ -77,7 +87,10 @@ async def _pm_user(session: AsyncSession, fund_id: str) -> PMUser:
 
 
 def _headers(pm_id: str, fund_id: str, role: str = "pm") -> dict[str, str]:
-    return {"X-PM-ID": pm_id, "X-Fund-ID": fund_id, "X-Role": role}
+    # Verified JWT for the member; fund_id/role come from DB membership,
+    # never from headers, so the extra arguments are intentionally unused.
+    assert _AUTH_HEADERS is not None
+    return _AUTH_HEADERS(f"{pm_id}@example.com")
 
 
 # ---------------------------------------------------------------------------
@@ -366,11 +379,11 @@ async def test_list_and_get_documents(client: TestClient, db_session: AsyncSessi
 
 
 @pytest.mark.asyncio
-async def test_deal_create_requires_identity_headers(
+async def test_deal_create_requires_verified_identity(
     client: TestClient,
     db_session: AsyncSession,
 ) -> None:
-    """Without X-PM-ID and X-Fund-ID the endpoint must fail."""
+    """Identity headers alone are not authentication; the endpoint must fail."""
     response = client.post(
         "/api/v1/deals",
         json={"name": "No Identity"},
@@ -440,6 +453,7 @@ async def test_other_fund_pm_cannot_list_documents(
 async def test_admin_can_see_deals(client: TestClient, db_session: AsyncSession) -> None:
     fund = await _fund_entity(db_session)
     user = await _pm_user(db_session, fund.id)
+    user.role = "admin"
     await db_session.commit()
 
     create_resp = client.post(

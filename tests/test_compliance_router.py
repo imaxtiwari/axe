@@ -7,12 +7,13 @@ client.
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from axe.config import Settings
 from axe.db.models import ComplianceEscalation, FundEntity, PMUser
 from axe.db.session import get_async_session
 from axe.main import create_app
@@ -25,9 +26,14 @@ pytestmark = pytest.mark.asyncio
 
 
 @pytest.fixture
-async def app_client(db_session: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
+async def app_client(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    auth_settings: Settings,
+) -> AsyncGenerator[AsyncClient, None]:
     """Return an AsyncClient with the session dependency overridden."""
-    app = create_app()
+    app = create_app(settings=auth_settings)
+    app.state.identity_session_factory = db_session_factory
 
     async def _override_get_async_session() -> AsyncGenerator[AsyncSession, None]:
         yield db_session
@@ -90,30 +96,25 @@ class TestAuthorization:
         self,
         db_session: AsyncSession,
         app_client: AsyncClient,
+        auth_headers: Callable[[str], dict[str, str]],
     ) -> None:
         fund = await _fund(db_session)
+        pm = await _pm_user(db_session, fund.id, role="pm")
+        officer = await _compliance_officer(db_session, fund.id)
         await _open_escalation(db_session, fund.id)
         await db_session.commit()
 
         # PM role is rejected.
         response = await app_client.get(
             "/api/v1/compliance/escalations",
-            headers={
-                "X-PM-ID": "pm-1",
-                "X-Fund-ID": fund.id,
-                "X-Role": "pm",
-            },
+            headers=auth_headers(pm.email),
         )
         assert response.status_code == 403
 
         # Compliance officer role is allowed.
         response = await app_client.get(
             "/api/v1/compliance/escalations",
-            headers={
-                "X-PM-ID": "co-1",
-                "X-Fund-ID": fund.id,
-                "X-Role": "compliance_officer",
-            },
+            headers=auth_headers(officer.email),
         )
         assert response.status_code == 200
         assert len(response.json()["escalations"]) == 1
@@ -122,8 +123,10 @@ class TestAuthorization:
         self,
         db_session: AsyncSession,
         app_client: AsyncClient,
+        auth_headers: Callable[[str], dict[str, str]],
     ) -> None:
         fund = await _fund(db_session)
+        pm = await _pm_user(db_session, fund.id, role="pm")
         officer = await _compliance_officer(db_session, fund.id)
         escalation = await _open_escalation(db_session, fund.id)
         await db_session.commit()
@@ -131,22 +134,14 @@ class TestAuthorization:
         response = await app_client.post(
             f"/api/v1/compliance/escalations/{escalation.id}/assign",
             json={"reviewer_id": officer.id},
-            headers={
-                "X-PM-ID": "pm-1",
-                "X-Fund-ID": fund.id,
-                "X-Role": "pm",
-            },
+            headers=auth_headers(pm.email),
         )
         assert response.status_code == 403
 
         response = await app_client.post(
             f"/api/v1/compliance/escalations/{escalation.id}/assign",
             json={"reviewer_id": officer.id},
-            headers={
-                "X-PM-ID": "co-1",
-                "X-Fund-ID": fund.id,
-                "X-Role": "compliance_officer",
-            },
+            headers=auth_headers(officer.email),
         )
         assert response.status_code == 200
         assert response.json()["status"] == "assigned"
@@ -155,30 +150,25 @@ class TestAuthorization:
         self,
         db_session: AsyncSession,
         app_client: AsyncClient,
+        auth_headers: Callable[[str], dict[str, str]],
     ) -> None:
         fund = await _fund(db_session)
+        pm = await _pm_user(db_session, fund.id, role="pm")
+        admin = await _pm_user(db_session, fund.id, role="admin")
         escalation = await _open_escalation(db_session, fund.id)
         await db_session.commit()
 
         response = await app_client.post(
             f"/api/v1/compliance/escalations/{escalation.id}/resolve",
             json={"decision": "approved", "note": "ok"},
-            headers={
-                "X-PM-ID": "pm-1",
-                "X-Fund-ID": fund.id,
-                "X-Role": "pm",
-            },
+            headers=auth_headers(pm.email),
         )
         assert response.status_code == 403
 
         response = await app_client.post(
             f"/api/v1/compliance/escalations/{escalation.id}/resolve",
             json={"decision": "approved", "note": "ok"},
-            headers={
-                "X-PM-ID": "admin-1",
-                "X-Fund-ID": fund.id,
-                "X-Role": "admin",
-            },
+            headers=auth_headers(admin.email),
         )
         assert response.status_code == 200
         assert response.json()["status"] == "resolved"
@@ -189,20 +179,18 @@ class TestIsolation:
         self,
         db_session: AsyncSession,
         app_client: AsyncClient,
+        auth_headers: Callable[[str], dict[str, str]],
     ) -> None:
         fund_a = await _fund(db_session)
         fund_b = await _fund(db_session)
+        officer = await _compliance_officer(db_session, fund_a.id)
         await _open_escalation(db_session, fund_a.id)
         await _open_escalation(db_session, fund_b.id)
         await db_session.commit()
 
         response = await app_client.get(
             "/api/v1/compliance/escalations",
-            headers={
-                "X-PM-ID": "co-1",
-                "X-Fund-ID": fund_a.id,
-                "X-Role": "compliance_officer",
-            },
+            headers=auth_headers(officer.email),
         )
         assert response.status_code == 200
         data = response.json()
@@ -215,19 +203,17 @@ class TestValidation:
         self,
         db_session: AsyncSession,
         app_client: AsyncClient,
+        auth_headers: Callable[[str], dict[str, str]],
     ) -> None:
         fund = await _fund(db_session)
+        officer = await _compliance_officer(db_session, fund.id)
         escalation = await _open_escalation(db_session, fund.id)
         await db_session.commit()
 
         response = await app_client.post(
             f"/api/v1/compliance/escalations/{escalation.id}/assign",
             json={"reviewer_id": "does-not-exist"},
-            headers={
-                "X-PM-ID": "co-1",
-                "X-Fund-ID": fund.id,
-                "X-Role": "compliance_officer",
-            },
+            headers=auth_headers(officer.email),
         )
         assert response.status_code == 400
 
@@ -235,8 +221,10 @@ class TestValidation:
         self,
         db_session: AsyncSession,
         app_client: AsyncClient,
+        auth_headers: Callable[[str], dict[str, str]],
     ) -> None:
         fund = await _fund(db_session)
+        officer = await _compliance_officer(db_session, fund.id)
         escalation = await _open_escalation(db_session, fund.id)
         service = ComplianceEscalationService(db_session)
         await service.resolve(escalation.id, "approved")
@@ -245,10 +233,6 @@ class TestValidation:
         response = await app_client.post(
             f"/api/v1/compliance/escalations/{escalation.id}/resolve",
             json={"decision": "rejected"},
-            headers={
-                "X-PM-ID": "co-1",
-                "X-Fund-ID": fund.id,
-                "X-Role": "compliance_officer",
-            },
+            headers=auth_headers(officer.email),
         )
         assert response.status_code == 400

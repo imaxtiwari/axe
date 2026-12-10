@@ -107,6 +107,9 @@ addopts = "--cov=axe --cov-report=term-missing"
 [tool.coverage.run]
 source = ["src/axe"]
 branch = true
+# coverage's sys.monitoring core breaks SQLAlchemy's Cython cache-key
+# traversal ('InternalTraversal' object is not callable) on Python 3.12.
+core = "ctrace"
 
 [tool.coverage.report]
 show_missing = true

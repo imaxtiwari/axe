@@ -154,7 +154,11 @@ class JWTVerifier:
                 raise AuthError("Invalid token time window")
             for name, prefix in (("sub", "user_"), ("sid", "sess_")):
                 value = claims.get(name)
-                if not isinstance(value, str) or not value.startswith(prefix) or len(value) <= len(prefix):
+                if (
+                    not isinstance(value, str)
+                    or not value.startswith(prefix)
+                    or len(value) <= len(prefix)
+                ):
                     raise AuthError("Invalid session identity")
             azp = claims.get("azp")
             if not isinstance(azp, str) or azp not in self.settings.clerk_authorized_parties:

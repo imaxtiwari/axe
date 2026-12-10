@@ -12,8 +12,10 @@ regressions in security/compliance code cannot cross the merge gate.
 from __future__ import annotations
 
 import asyncio
+import base64
 import itertools
 import json
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -21,11 +23,14 @@ from unittest import mock
 
 import pytest
 from cryptography.fernet import InvalidToken
-from fastapi import Depends, FastAPI, HTTPException, status
-from fastapi import Request as FastAPIRequest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import Depends, FastAPI, Request, status
+from httpx import ASGITransport, AsyncClient
+from jose import jwt
 from pydantic import BaseModel
 from sqlalchemy import literal, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from axe.agents.llm import LLMProvider, LLMResponse
 from axe.config import Settings
@@ -38,9 +43,9 @@ from axe.db.models import (
     ThesisVersion,
     TickerRegistry,
 )
-from axe.exceptions import IsolationError
+from axe.exceptions import AuthError, IsolationError
 from axe.security.audit import AuditService, audit_action
-from axe.security.authz import require_role
+from axe.security.authz import require_compliance_role, require_role
 from axe.security.context import (
     RequestContext,
     get_request_context,
@@ -57,7 +62,9 @@ from axe.security.encryption import (
     generate_fernet_key,
     get_fernet,
 )
+from axe.security.identity import resolve_identity, resolve_owner, validate_membership
 from axe.security.isolation import IsolationService
+from axe.security.jwt import JWTVerifier
 from axe.services.export import ExportService
 from axe.services.mnpi import MNPIReviewAgent, MNPIService
 from axe.services.retention import RetentionService
@@ -78,15 +85,102 @@ async def _fund_entity(session: AsyncSession) -> FundEntity:
     return fund
 
 
-async def _pm_user(session: AsyncSession, fund_id: str) -> PMUser:
+async def _pm_user(session: AsyncSession, fund_id: str, *, role: str = "pm") -> PMUser:
     user = PMUser(
         id=str(uuid.uuid4()),
         fund_entity_id=fund_id,
         email=f"tm_{uuid.uuid4().hex[:8]}@example.com",
+        role=role,
     )
     session.add(user)
     await session.flush()
     return user
+
+
+# HTTP identity now comes only from a verified Clerk JWT resolved against
+# authoritative DB membership (see tests/test_step04_identity.py). These
+# helpers mint synthetic signed tokens; identity headers are never trusted.
+
+
+@pytest.fixture(scope="module")
+def signing_key() -> tuple[str, dict[str, Any]]:
+    private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    numbers = private.public_key().public_numbers()
+
+    def encode(value: int) -> str:
+        return (
+            base64.urlsafe_b64encode(value.to_bytes((value.bit_length() + 7) // 8, "big"))
+            .decode()
+            .rstrip("=")
+        )
+
+    public = {
+        "kty": "RSA",
+        "kid": "synthetic",
+        "alg": "RS256",
+        "use": "sig",
+        "n": encode(numbers.n),
+        "e": encode(numbers.e),
+    }
+    pem = private.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+    ).decode()
+    return pem, public
+
+
+@pytest.fixture
+def auth_settings(signing_key: tuple[str, dict[str, Any]]) -> Settings:
+    return Settings(
+        app_env="test",
+        clerk_issuer="https://issuer.example.invalid",
+        clerk_authorized_parties=["https://signin.example.invalid"],
+        clerk_jwks_json=json.dumps({"keys": [signing_key[1]]}),
+    )
+
+
+def _token(
+    signing_key: tuple[str, dict[str, Any]],
+    email: str,
+    headers: dict[str, Any] | None = None,
+    **overrides: Any,
+) -> str:
+    now = int(time.time())
+    claims = {
+        "iss": "https://issuer.example.invalid",
+        "sub": "user_synthetic",
+        "sid": "sess_synthetic",
+        "iat": now - 1,
+        "nbf": now - 1,
+        "exp": now + 60,
+        "azp": "https://signin.example.invalid",
+        "email": email,
+        "email_verified": True,
+    }
+    claims.update(overrides)
+    return jwt.encode(
+        claims,
+        signing_key[0],
+        algorithm="RS256",
+        headers=headers or {"kid": "synthetic"},
+    )
+
+
+def _bearer(signing_key: tuple[str, dict[str, Any]], email: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {_token(signing_key, email)}"}
+
+
+def _authed_app(
+    auth_settings: Settings,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> FastAPI:
+    app = FastAPI()
+    install_middleware(app, auth_settings)
+    app.state.identity_session_factory = db_session_factory
+    return app
+
+
+def _client(app: FastAPI) -> AsyncClient:
+    return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
 
 
 # ---------------------------------------------------------------------------
@@ -539,7 +633,7 @@ async def test_mnpi_rejected_signal_stays_blocked(db_session: AsyncSession) -> N
 
 
 @pytest.mark.parametrize(
-    "allowed_roles,request_role,expected_status",
+    "allowed_roles,member_role,expected_status",
     [
         ({"pm"}, "pm", 200),
         ({"pm", "admin"}, "pm", 200),
@@ -549,43 +643,60 @@ async def test_mnpi_rejected_signal_stays_blocked(db_session: AsyncSession) -> N
         ({"admin"}, "pm", 403),
     ],
 )
-def test_require_role_property(
-    allowed_roles: set[str], request_role: str, expected_status: int
+@pytest.mark.asyncio
+async def test_require_role_property(
+    allowed_roles: set[str],
+    member_role: str,
+    expected_status: int,
+    auth_settings: Settings,
+    signing_key: tuple[str, dict[str, Any]],
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """require_role rejects any role outside the allow-list."""
-    app = FastAPI()
+    """require_role rejects any membership role outside the allow-list.
+
+    The role comes from authoritative DB membership behind a verified JWT;
+    a forged X-Role header claiming an allowed role must not change it.
+    """
+    fund = await _fund_entity(db_session)
+    user = await _pm_user(db_session, fund.id, role=member_role)
+    app = _authed_app(auth_settings, db_session_factory)
 
     @app.get("/rbac", dependencies=[Depends(require_role(*allowed_roles))])
     async def _endpoint() -> dict:
         return {"ok": True}
 
-    from fastapi.testclient import TestClient
-
-    # Avoid DB setup: the dependency only needs headers, so we can call directly
-    # via a lightweight ASGI app.  The context is rebuilt from headers by the
-    # get_request_context dependency.
-    client = TestClient(app)
-    response = client.get("/rbac", headers={"X-PM-ID": "pm_1", "X-Role": request_role})
+    headers = {
+        **_bearer(signing_key, user.email),
+        "X-PM-ID": "forged",
+        "X-Role": next(iter(allowed_roles)),
+    }
+    async with _client(app) as client:
+        response = await client.get("/rbac", headers=headers)
     assert response.status_code == expected_status, response.text
 
 
-def test_rbac_forbidden_detail_does_not_leak() -> None:
+@pytest.mark.asyncio
+async def test_rbac_forbidden_detail_does_not_leak(
+    auth_settings: Settings,
+    signing_key: tuple[str, dict[str, Any]],
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
     """403 responses expose allowed roles but not internal state."""
-    dep = require_role("admin")
+    fund = await _fund_entity(db_session)
+    user = await _pm_user(db_session, fund.id, role="pm")
+    app = _authed_app(auth_settings, db_session_factory)
 
-    ctx = RequestContext(pm_id="pm_1", role="pm")
-    token = RequestContext.set_current(ctx)
-    try:
-        with pytest.raises(HTTPException) as exc_info:
-            # The dependency is async but can be inspected by direct call.
-            import asyncio
+    @app.get("/rbac", dependencies=[Depends(require_role("admin"))])
+    async def _endpoint() -> dict:
+        return {"ok": True}
 
-            asyncio.run(dep(ctx=ctx))
-        assert exc_info.value.status_code == status.HTTP_403_FORBIDDEN
-        assert "admin" in str(exc_info.value.detail)
-        assert "internal" not in str(exc_info.value.detail).lower()
-    finally:
-        RequestContext.reset_current(token)
+    async with _client(app) as client:
+        response = await client.get("/rbac", headers=_bearer(signing_key, user.email))
+    assert response.status_code == status.HTTP_403_FORBIDDEN
+    assert "admin" in response.text
+    assert "internal" not in response.text.lower()
 
 
 # ---------------------------------------------------------------------------
@@ -891,112 +1002,190 @@ def test_request_context_current_raises_outside_context() -> None:
         pass
 
 
-def test_request_context_from_headers_builds_bypass_in_dev() -> None:
-    """In dev/test mode a missing pm_id creates a bypass context."""
-    request = FastAPIRequest(
-        {
-            "type": "http",
-            "headers": [[b"user-agent", b"pytest"]],
-            "method": "GET",
-            "path": "/",
-            "http_version": "1.1",
-        }
-    )
-    ctx = RequestContext.from_headers(request, settings=Settings(app_env="test"))
-    assert ctx.is_bypass is True
-    assert ctx.role == "pm"
+@pytest.mark.asyncio
+async def test_request_context_headers_do_not_build_bypass_in_dev(
+    auth_settings: Settings,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Premise changed: there is no dev/test header bypass any more.
 
+    Identity headers alone are denied in every environment and the handler
+    never runs, even with an internal bind() active.
+    """
+    app = _authed_app(auth_settings, db_session_factory)
+    calls: list[str] = []
 
-def test_request_context_from_headers_extracts_identity_headers() -> None:
-    """Headers are parsed into RequestContext fields."""
-    request = FastAPIRequest(
-        {
-            "type": "http",
-            "headers": [
-                [b"x-pm-id", b"pm_42"],
-                [b"x-fund-id", b"fund_99"],
-                [b"x-role", b"admin"],
-                [b"x-request-id", b"req_1"],
-                [b"user-agent", b"compliance-test"],
-            ],
-            "method": "GET",
-            "path": "/",
-            "http_version": "1.1",
-        }
-    )
-    ctx = RequestContext.from_headers(request, settings=Settings(app_env="test"))
-    assert ctx.pm_id == "pm_42"
-    assert ctx.fund_id == "fund_99"
-    assert ctx.role == "admin"
-    assert ctx.request_id == "req_1"
-    assert ctx.user_agent == "compliance-test"
-    assert ctx.is_bypass is False
+    @app.get("/ping")
+    async def ping() -> dict:
+        calls.append("called")
+        return {"pm_id": RequestContext.current().pm_id}
+
+    with RequestContext.bind(pm_id="forged", fund_id="forged", role="admin"):
+        async with _client(app) as client:
+            response = await client.get(
+                "/ping",
+                headers={"X-PM-ID": "forged", "X-Fund-ID": "forged", "X-Role": "admin"},
+            )
+    assert response.status_code == 401
+    assert calls == []
 
 
 @pytest.mark.asyncio
-async def test_request_context_dependency_yields_ctx() -> None:
-    """The dependency installs the context and cleans up after yielding."""
-    request = FastAPIRequest(
-        {
-            "type": "http",
-            "headers": [[b"x-pm-id", b"pm_dep"]],
-            "method": "GET",
-            "path": "/",
-            "http_version": "1.1",
+async def test_request_context_ignores_identity_headers(
+    auth_settings: Settings,
+    signing_key: tuple[str, dict[str, Any]],
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Premise changed: identity headers are not parsed into the context.
+
+    pm_id, fund_id and role come from DB membership behind the verified
+    JWT; only request metadata (request id, user agent) is carried over.
+    """
+    fund = await _fund_entity(db_session)
+    user = await _pm_user(db_session, fund.id, role="pm")
+    app = _authed_app(auth_settings, db_session_factory)
+
+    @app.get("/whoami")
+    async def whoami(ctx: RequestContext = Depends(get_request_context)) -> dict:
+        return {
+            "pm_id": ctx.pm_id,
+            "fund_id": ctx.fund_id,
+            "role": ctx.role,
+            "request_id": ctx.request_id,
+            "user_agent": ctx.user_agent,
         }
-    )
-    async for _ctx in request_context_dependency(request):
-        assert RequestContext.current().pm_id == "pm_dep"
-    # After the generator returns the context should be reset.
-    # We cannot assert current() raises in auto mode, but the API surface is exercised.
 
-
-def test_require_identity_returns_identity() -> None:
-    """require_identity returns a verified RequestIdentity."""
-    with RequestContext.bind(pm_id="pm_id", fund_id="fund_id", role="admin"):
-        identity = require_identity()
-        assert identity.pm_id == "pm_id"
-        assert identity.fund_id == "fund_id"
-        assert identity.role == "admin"
+    headers = {
+        **_bearer(signing_key, user.email),
+        "X-PM-ID": "pm_42",
+        "X-Fund-ID": "fund_99",
+        "X-Role": "admin",
+        "X-Request-ID": "req_1",
+        "User-Agent": "compliance-test",
+    }
+    async with _client(app) as client:
+        response = await client.get("/whoami", headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "pm_id": user.id,
+        "fund_id": fund.id,
+        "role": "pm",
+        "request_id": "req_1",
+        "user_agent": "compliance-test",
+    }
 
 
 @pytest.mark.asyncio
-async def test_request_context_middleware_adds_request_id_header() -> None:
+async def test_request_context_dependency_yields_ctx(
+    auth_settings: Settings,
+    signing_key: tuple[str, dict[str, Any]],
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """The dependency yields the middleware-verified context, then cleans up."""
+    fund = await _fund_entity(db_session)
+    user = await _pm_user(db_session, fund.id)
+    app = _authed_app(auth_settings, db_session_factory)
+
+    @app.get("/dep")
+    async def dep(ctx: RequestContext = Depends(request_context_dependency)) -> dict:
+        assert ctx is RequestContext.current()
+        return {"pm_id": ctx.pm_id}
+
+    async with _client(app) as client:
+        response = await client.get("/dep", headers=_bearer(signing_key, user.email))
+    assert response.status_code == 200, response.text
+    assert response.json() == {"pm_id": user.id}
+    # After the request the verified context must not leak into this scope.
+    assert RequestContext.current_or_none() is None
+
+
+@pytest.mark.asyncio
+async def test_require_identity_returns_identity(
+    auth_settings: Settings,
+    signing_key: tuple[str, dict[str, Any]],
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """require_identity returns the verified membership identity.
+
+    An internal bind() alone is not HTTP authentication proof and raises.
+    """
+    fund = await _fund_entity(db_session)
+    user = await _pm_user(db_session, fund.id, role="admin")
+    app = _authed_app(auth_settings, db_session_factory)
+
+    @app.get("/identity")
+    async def identity(request: Request) -> dict:
+        ident = require_identity(request)
+        return {"pm_id": ident.pm_id, "fund_id": ident.fund_id, "role": ident.role}
+
+    async with _client(app) as client:
+        response = await client.get("/identity", headers=_bearer(signing_key, user.email))
+    assert response.status_code == 200, response.text
+    assert response.json() == {"pm_id": user.id, "fund_id": fund.id, "role": "admin"}
+
+    bare_request = Request({"type": "http", "headers": []})
+    with (
+        RequestContext.bind(pm_id="forged", fund_id="forged", role="admin"),
+        pytest.raises(AuthError),
+    ):
+        require_identity(bare_request)
+
+
+@pytest.mark.asyncio
+async def test_request_context_middleware_adds_request_id_header(
+    auth_settings: Settings,
+    signing_key: tuple[str, dict[str, Any]],
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
     """Middleware propagates X-Request-ID back to the response."""
-    app = FastAPI()
-    install_middleware(app)
+    fund = await _fund_entity(db_session)
+    user = await _pm_user(db_session, fund.id)
+    app = _authed_app(auth_settings, db_session_factory)
 
     @app.get("/ping")
     async def ping() -> dict:
         return {"pm_id": RequestContext.current().pm_id}
 
-    from fastapi.testclient import TestClient
-
-    client = TestClient(app)
-    response = client.get("/ping", headers={"X-PM-ID": "pm_1"})
-    assert response.status_code == 200
-    assert "X-Request-ID" in response.headers
-    assert response.json()["pm_id"] == "pm_1"
+    headers = {**_bearer(signing_key, user.email), "X-Request-ID": "req_ping_1"}
+    async with _client(app) as client:
+        response = await client.get("/ping", headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.headers["X-Request-ID"] == "req_ping_1"
+    assert response.json()["pm_id"] == user.id
 
 
 @pytest.mark.asyncio
-async def test_get_request_context_dependency_uses_headers() -> None:
-    """get_request_context integrates with FastAPI header injection."""
-    request = FastAPIRequest(
-        {
-            "type": "http",
-            "headers": [
-                [b"x-pm-id", b"pm_header"],
-                [b"x-role", b"compliance"],
-            ],
-            "method": "GET",
-            "path": "/",
-            "http_version": "1.1",
-        }
-    )
-    ctx = await get_request_context(request, x_pm_id="pm_header", x_role="compliance")
-    assert ctx.pm_id == "pm_header"
-    assert ctx.role == "compliance"
+async def test_get_request_context_uses_verified_membership(
+    auth_settings: Settings,
+    signing_key: tuple[str, dict[str, Any]],
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Premise changed: get_request_context consumes verified membership.
+
+    Forged identity headers and role claims cannot override the DB record.
+    """
+    fund = await _fund_entity(db_session)
+    user = await _pm_user(db_session, fund.id, role="compliance")
+    app = _authed_app(auth_settings, db_session_factory)
+
+    @app.get("/ctx")
+    async def ctx_endpoint(ctx: RequestContext = Depends(get_request_context)) -> dict:
+        return {"pm_id": ctx.pm_id, "role": ctx.role}
+
+    headers = {
+        **_bearer(signing_key, user.email),
+        "X-PM-ID": "pm_header",
+        "X-Role": "admin",
+    }
+    async with _client(app) as client:
+        response = await client.get("/ctx", headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.json() == {"pm_id": user.id, "role": "compliance"}
 
 
 def test_install_middleware_rejects_non_fastapi_app() -> None:
@@ -1424,3 +1613,269 @@ async def test_mnpi_review_llm_provider_raises_then_heuristic(
     agent = MNPIReviewAgent(provider=_ExplodingProvider(), threshold=0.99)
     result = await agent.review("weather is nice", ticker="SPY")
     assert result.flagged is False
+
+
+# ---------------------------------------------------------------------------
+# Verified JWT + membership resolution — fail closed on every bad input
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        {"clerk_issuer": "http://issuer.example.invalid"},
+        {"clerk_issuer": "https://user:pass@issuer.example.invalid"},
+        {"clerk_issuer": "https://issuer.example.invalid?x=1"},
+        {"clerk_issuer": "https://issuer.example.invalid#frag"},
+        {"clerk_authorized_parties": []},
+        {"clerk_authorized_parties": ["https://*.example.invalid"]},
+        {"clerk_authorized_parties": ["https://signin.example.invalid/path"]},
+        {"clerk_authorized_parties": ["ftp://signin.example.invalid"]},
+        {"app_env": "production"},  # synthetic JWKS JSON is test-only
+        {"clerk_jwks_json": None, "clerk_jwks_url": None},
+        {"clerk_jwks_json": None, "clerk_jwks_url": "http://keys.example.invalid/jwks"},
+        {"clerk_jwks_json": None, "clerk_jwks_url": "https://keys.example.invalid/jwks#frag"},
+    ],
+)
+@pytest.mark.asyncio
+async def test_jwt_verifier_rejects_bad_configuration(
+    auth_settings: Settings,
+    signing_key: tuple[str, dict[str, Any]],
+    update: dict[str, Any],
+) -> None:
+    """Misconfigured issuer, origins, or key source never verify a token."""
+    settings = auth_settings.model_copy(update=update)
+    with pytest.raises(AuthError):
+        await JWTVerifier(settings).verify(_token(signing_key, "member@example.invalid"))
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"no_keys": []},
+        {"keys": "not-a-list"},
+        {"keys": ["not-a-dict"]},
+        {"keys": []},
+        {"keys": [{"kid": "a", "kty": "EC", "n": "x", "e": "AQAB"}]},
+        {"keys": [{"kid": "a", "kty": "RSA", "alg": "HS256", "n": "x", "e": "AQAB"}]},
+        {"keys": [{"kid": "a", "kty": "RSA", "use": "enc", "n": "x", "e": "AQAB"}]},
+        {"keys": [{"kid": "a", "kty": "RSA", "n": "x", "e": "AQAB", "d": "private"}]},
+        {"keys": [{"kid": "a", "kty": "RSA", "e": "AQAB"}]},
+        {
+            "keys": [
+                {"kid": "a", "kty": "RSA", "n": "x", "e": "AQAB"},
+                {"kid": "a", "kty": "RSA", "n": "y", "e": "AQAB"},
+            ]
+        },
+    ],
+)
+def test_jwt_key_index_rejects_bad_documents(document: Any) -> None:
+    """Only well-formed public RSA signing keys are ever indexed."""
+    with pytest.raises(AuthError):
+        JWTVerifier._index_keys(document)
+
+
+@pytest.mark.parametrize(
+    "bad_token",
+    ["", "x" * 16385, "not-a-jwt"],
+)
+@pytest.mark.asyncio
+async def test_jwt_verifier_rejects_malformed_tokens(
+    auth_settings: Settings,
+    bad_token: str,
+) -> None:
+    """Empty, oversized, and unparseable tokens fail closed."""
+    with pytest.raises(AuthError):
+        await JWTVerifier(auth_settings).verify(bad_token)
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"kid": "unknown"},
+        {"kid": "synthetic", "jku": "https://attacker.invalid/jwks"},
+        {"kid": "synthetic", "x5u": "https://attacker.invalid/cert"},
+        {"kid": ""},
+    ],
+)
+@pytest.mark.asyncio
+async def test_jwt_verifier_rejects_bad_headers(
+    auth_settings: Settings,
+    signing_key: tuple[str, dict[str, Any]],
+    headers: dict[str, Any],
+) -> None:
+    """Unknown keys and token-directed key discovery are refused."""
+    token = _token(signing_key, "member@example.invalid", headers=headers)
+    with pytest.raises(AuthError):
+        await JWTVerifier(auth_settings).verify(token)
+
+
+@pytest.mark.asyncio
+async def test_jwt_verifier_fetches_and_caches_remote_jwks(
+    auth_settings: Settings,
+    signing_key: tuple[str, dict[str, Any]],
+) -> None:
+    """Remote JWKS is fetched once from the configured URL, then cached."""
+    settings = auth_settings.model_copy(
+        update={
+            "clerk_jwks_json": None,
+            "clerk_jwks_url": "https://keys.example.invalid/jwks.json",
+        }
+    )
+    calls: list[str] = []
+
+    class _Response:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {"keys": [signing_key[1]]}
+
+    class _Client:
+        def __init__(self, **kwargs: Any) -> None:
+            assert kwargs.get("trust_env") is False
+
+        async def __aenter__(self) -> _Client:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def get(self, url: str) -> _Response:
+            calls.append(url)
+            return _Response()
+
+    verifier = JWTVerifier(settings)
+    token = _token(signing_key, "member@example.invalid")
+    with mock.patch("axe.security.jwt.httpx.AsyncClient", _Client):
+        first = await verifier.verify(token)
+        second = await verifier.verify(token)
+    assert first.email == second.email == "member@example.invalid"
+    assert calls == ["https://keys.example.invalid/jwks.json"]
+
+
+@pytest.mark.asyncio
+async def test_identity_resolution_is_authoritative(db_session: AsyncSession) -> None:
+    """Membership resolves by verified email and by owner id, or not at all."""
+    fund = await _fund_entity(db_session)
+    user = await _pm_user(db_session, fund.id, role="compliance_officer")
+
+    by_email = await resolve_identity(db_session, user.email)
+    assert by_email.id == user.id
+    by_owner = await resolve_owner(db_session, user.id)
+    assert by_owner.id == user.id
+
+    with pytest.raises(AuthError):
+        await resolve_identity(db_session, "nobody@example.invalid")
+    with pytest.raises(AuthError):
+        await resolve_owner(db_session, str(uuid.uuid4()))
+
+    user.active = False
+    await db_session.flush()
+    with pytest.raises(AuthError):
+        await resolve_identity(db_session, user.email)
+    with pytest.raises(AuthError):
+        await resolve_owner(db_session, user.id)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"active": False},
+        {"id": "  "},
+        {"fund_entity_id": ""},
+        {"role": "superuser"},
+    ],
+)
+def test_validate_membership_rejects_malformed_users(overrides: dict[str, Any]) -> None:
+    """Malformed or disabled membership never invents defaults."""
+    user = PMUser(
+        id=str(uuid.uuid4()),
+        fund_entity_id=str(uuid.uuid4()),
+        email="member@example.invalid",
+        role="pm",
+        active=True,
+    )
+    for field_name, value in overrides.items():
+        setattr(user, field_name, value)
+    with pytest.raises(AuthError):
+        validate_membership(user)
+    with pytest.raises(AuthError):
+        validate_membership(None)
+
+
+def test_ensure_identity_requires_pm_id() -> None:
+    """A context without pm_id cannot produce an identity."""
+    with pytest.raises(RuntimeError, match="identity is required"):
+        RequestContext().ensure_identity()
+
+
+@pytest.mark.asyncio
+async def test_middleware_closes_websockets_and_exempts_health(
+    auth_settings: Settings,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Websockets are refused; only the health paths are exempt."""
+    app = _authed_app(auth_settings, db_session_factory)
+
+    @app.get("/healthz")
+    async def healthz() -> dict:
+        return {"ok": True}
+
+    async with _client(app) as client:
+        response = await client.get("/healthz")
+        assert response.status_code == 200
+        assert "X-Request-ID" in response.headers
+        # Duplicate Authorization headers are ambiguous and denied.
+        response = await client.get(
+            "/healthz",
+            headers=[("Authorization", "Bearer a"), ("Authorization", "Bearer b")],
+        )
+        assert response.status_code == 200  # health stays exempt
+        response = await client.post(
+            "/healthz",
+            headers=[("Authorization", "Bearer a"), ("Authorization", "Bearer b")],
+        )
+        assert response.status_code == 401
+        assert response.headers["WWW-Authenticate"] == "Bearer"
+
+    sent: list[Any] = []
+
+    async def _receive() -> Any:
+        return {"type": "websocket.connect"}
+
+    async def _send(message: Any) -> None:
+        sent.append(message)
+
+    from axe.security.context import RequestContextMiddleware
+
+    middleware = RequestContextMiddleware(app, auth_settings)
+    await middleware({"type": "websocket", "headers": []}, _receive, _send)
+    assert sent == [{"type": "websocket.close", "code": 1008}]
+
+
+@pytest.mark.asyncio
+async def test_require_compliance_role_and_forged_context(
+    auth_settings: Settings,
+    signing_key: tuple[str, dict[str, Any]],
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Compliance roles pass; a forged context object never does."""
+    fund = await _fund_entity(db_session)
+    user = await _pm_user(db_session, fund.id, role="compliance_officer")
+    app = _authed_app(auth_settings, db_session_factory)
+
+    @app.get("/compliance", dependencies=[Depends(require_compliance_role())])
+    async def _endpoint() -> dict:
+        return {"ok": True}
+
+    async with _client(app) as client:
+        response = await client.get("/compliance", headers=_bearer(signing_key, user.email))
+    assert response.status_code == 200, response.text
+
+    dep = require_role("admin")
+    forged = RequestContext(pm_id="forged", fund_id="forged", role="admin")
+    bare_request = Request({"type": "http", "headers": []})
+    with pytest.raises(AuthError):
+        await dep(request=bare_request, ctx=forged)
